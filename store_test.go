@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestStoreLocations(t *testing.T) {
@@ -33,58 +35,121 @@ func TestStoreLocations(t *testing.T) {
 func TestPrivateStore(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "config", "agent-q")
 	t.Setenv("AGENT_Q_HOME", directory)
-	invoke(t, "", exitOK, "list")
+	invoke(t, "", exitOK, askArgs("demo", "draft", "q1", "Keep the outline?")...)
 	assertMode(t, directory, 0o700)
 	assertMode(t, filepath.Dir(directory), 0o700)
 	lock := filepath.Join(directory, ".lock")
 	lockBefore := assertMode(t, lock, 0o600)
 	statePath := filepath.Join(directory, stateFile)
-	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
-		t.Fatalf("empty read should leave state file absent, stat error %v", err)
-	}
-	invoke(t, "", exitOK, askArgs("demo", "draft", "q1", "Keep the outline?")...)
+	invoke(t, "", exitOK, askArgs("demo", "draft", "q2", "Keep the heading?")...)
 	assertMode(t, statePath, 0o600)
 	if !os.SameFile(lockBefore, assertMode(t, lock, 0o600)) {
 		t.Fatal("write replaced the stable lock")
 	}
 }
 
+func TestReadCommandsDoNotInitializeStore(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		name := "missing directory"
+		if existing {
+			name = "empty directory"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "config")
+			directory := filepath.Join(parent, "agent-q")
+			if existing {
+				directory = privateFixtureDir(t)
+			}
+			t.Setenv("AGENT_Q_HOME", directory)
+
+			list := decodeResponse(t, invoke(t, "", exitOK, "list", "--json"))
+			if list.Questions == nil || len(*list.Questions) != 0 {
+				t.Fatalf("expected an empty list, got %+v", list)
+			}
+			message := invoke(t, "", exitFailure, "show", fixtureQuestion().ID)
+			if !strings.Contains(message, "question not found") {
+				t.Fatalf("unexpected show diagnostic %q", message)
+			}
+			if !existing {
+				assertAbsent(t, parent)
+			}
+			assertAbsent(t, filepath.Join(directory, ".lock"))
+			assertAbsent(t, filepath.Join(directory, stateFile))
+		})
+	}
+}
+
+func TestReadCommandsWhileWriterHoldsLock(t *testing.T) {
+	directory := privateFixtureDir(t)
+	t.Setenv("AGENT_Q_HOME", directory)
+	published := asked(t, invoke(t, "", exitOK, askArgs("demo", "draft", "q1", "--json", "Keep the outline?")...))
+	path := filepath.Join(directory, stateFile)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(directory, lockFile), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("hold writer lock: %v", err)
+	}
+	// Release the lock if a regressed read waits for it so the test can fail promptly.
+	guard := time.AfterFunc(5*time.Second, func() { _ = lock.Close() })
+	defer guard.Stop()
+	list := decodeResponse(t, invoke(t, "", exitOK, "list", "--json")).Questions
+	if list == nil || len(*list) != 1 || (*list)[0].ID != published.ID || (*list)[0].Text != published.Text {
+		t.Fatalf("expected the published question in list, got %v", list)
+	}
+	if got := asked(t, invoke(t, "", exitOK, "show", "--json", published.ID)); got.ID != published.ID || got.Text != published.Text {
+		t.Fatalf("expected the published question in show, got %+v", got)
+	}
+	if !guard.Stop() {
+		t.Fatal("list and show did not finish while the writer held the lock")
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("reads changed the published state, read error %v", err)
+	}
+}
+
 func TestRejectUnsafeStore(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(*testing.T, string) string
+		name, diagnostic string
+		setup            func(*testing.T, string) string
 	}{
-		{"nonprivate directory", func(t *testing.T, root string) string {
+		{"nonprivate directory", "permissions 0700", func(t *testing.T, root string) string {
 			if err := os.Chmod(root, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { assertMode(t, root, 0o755) })
 			return root
 		}},
-		{"directory symlink", func(t *testing.T, root string) string {
+		{"directory symlink", "permissions 0700", func(t *testing.T, root string) string {
 			link := filepath.Join(t.TempDir(), "link")
 			if err := os.Symlink(root, link); err != nil {
 				t.Fatal(err)
 			}
 			return link
 		}},
-		{"public state file", func(t *testing.T, root string) string {
+		{"public state file", "open store state", func(t *testing.T, root string) string {
 			writeFixture(t, filepath.Join(root, stateFile), []byte("{\"version\":1,\"questions\":[]}"), 0o644)
 			return root
 		}},
-		{"public lock file", func(t *testing.T, root string) string {
+		{"public lock file", "store lock", func(t *testing.T, root string) string {
 			lock := filepath.Join(root, ".lock")
 			writeFixture(t, lock, []byte{}, 0o644)
 			t.Cleanup(func() { assertMode(t, lock, 0o644) })
 			return root
 		}},
-		{"state symlink", func(t *testing.T, root string) string {
+		{"state symlink", "open store state", func(t *testing.T, root string) string {
 			if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), filepath.Join(root, stateFile)); err != nil {
 				t.Fatal(err)
 			}
 			return root
 		}},
-		{"lock symlink", func(t *testing.T, root string) string {
+		{"lock symlink", "store lock", func(t *testing.T, root string) string {
 			if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), filepath.Join(root, ".lock")); err != nil {
 				t.Fatal(err)
 			}
@@ -94,8 +159,23 @@ func TestRejectUnsafeStore(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("AGENT_Q_HOME", tt.setup(t, privateFixtureDir(t)))
-			invoke(t, "", exitFailure, askArgs("demo", "draft", "q1", "--json", "Keep the outline?")...)
+			for _, args := range [][]string{
+				{"list", "--json"},
+				{"show", fixtureQuestion().ID},
+				askArgs("demo", "draft", "q1", "--json", "Keep the outline?"),
+			} {
+				if message := invoke(t, "", exitFailure, args...); !strings.Contains(message, tt.diagnostic) {
+					t.Fatalf("%s returned unexpected error %q", args[0], message)
+				}
+			}
 		})
+	}
+}
+
+func assertAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be absent, stat error %v", filepath.Base(path), err)
 	}
 }
 
@@ -179,16 +259,18 @@ func TestCorruptStorePreserved(t *testing.T) {
 			t.Setenv("AGENT_Q_HOME", directory)
 			path := filepath.Join(directory, stateFile)
 			writeFixture(t, path, []byte(tt.content), 0o600)
-			message := invoke(t, "", exitFailure, askArgs("demo", "draft", "q2", "--json", "Keep the outline?")...)
-			if !strings.Contains(message, tt.errorText) || strings.Contains(message, "never-echo-fixture") {
-				t.Fatalf("unexpected storage error %q", message)
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(data) != tt.content {
-				t.Fatal("damaged store was overwritten")
+			for _, args := range [][]string{
+				{"list", "--json"},
+				{"show", "--json", fixtureQuestion().ID},
+				askArgs("demo", "draft", "q2", "--json", "Keep the outline?"),
+			} {
+				message := invoke(t, "", exitFailure, args...)
+				if !strings.Contains(message, tt.errorText) || strings.Contains(message, "never-echo-fixture") {
+					t.Fatalf("%s returned unexpected storage error %q", args[0], message)
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != tt.content {
+					t.Fatalf("%s changed the damaged store, read error %v", args[0], err)
+				}
 			}
 		})
 	}
@@ -282,15 +364,26 @@ func TestRetainedTextWithUpdatedPathPolicy(t *testing.T) {
 func TestPendingWriteRecovery(t *testing.T) {
 	directory := privateFixtureDir(t)
 	t.Setenv("AGENT_Q_HOME", directory)
-	id := strings.TrimSpace(invoke(t, "", exitOK, askArgs("demo", "draft", "q1", "Keep the outline?")...))
+	args := askArgs("demo", "draft", "q1", "Keep the outline?")
+	id := strings.TrimSpace(invoke(t, "", exitOK, args...))
 	pending := filepath.Join(directory, pendingFile)
 	unrelated := filepath.Join(directory, ".questions-fixture")
 	writeFixture(t, pending, []byte("interrupted write"), 0o600)
 	writeFixture(t, unrelated, []byte("unrelated fixture"), 0o600)
-	invoke(t, "", exitOK, "show", id)
-	if _, err := os.Lstat(pending); !os.IsNotExist(err) {
-		t.Fatalf("pending state not removed: %v", err)
+	list := decodeResponse(t, invoke(t, "", exitOK, "list", "--json"))
+	if list.Questions == nil || len(*list.Questions) != 1 || (*list.Questions)[0].ID != id {
+		t.Fatalf("expected the published question, got %+v", list)
 	}
+	if q := asked(t, invoke(t, "", exitOK, "show", "--json", id)); q.ID != id {
+		t.Fatalf("show returned %s, want %s", q.ID, id)
+	}
+	if got, err := os.ReadFile(pending); err != nil || string(got) != "interrupted write" {
+		t.Fatalf("read changed the pending state: %v", err)
+	}
+	if got := strings.TrimSpace(invoke(t, "", exitOK, args...)); got != id {
+		t.Fatalf("ask retry returned %s, want %s", got, id)
+	}
+	assertAbsent(t, pending)
 	if got, err := os.ReadFile(unrelated); err != nil || string(got) != "unrelated fixture" {
 		t.Fatalf("unrelated file changed: %v", err)
 	}
@@ -320,6 +413,7 @@ func TestCLIPersistenceErrorWithUnsafePendingFile(t *testing.T) {
 			t.Setenv("AGENT_Q_HOME", directory)
 			pending := filepath.Join(directory, pendingFile)
 			test.setup(t, pending)
+			invoke(t, "", exitOK, "list")
 			diagnostic := invoke(t, "", exitFailure, askArgs("demo", "draft", "q1", "--json", "Keep the outline?")...)
 			if !strings.Contains(diagnostic, "pending state") {
 				t.Fatalf("unexpected error %q", diagnostic)

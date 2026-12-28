@@ -16,6 +16,7 @@ import (
 
 const (
 	stateFile        = "questions.json"
+	lockFile         = ".lock"
 	pendingFile      = ".questions.pending"
 	unicodeEscapeLen = len(`\u0000`)
 )
@@ -42,10 +43,44 @@ func locateStore() (store, error) {
 }
 
 func (s store) access(mutation bool, operation func(*state) (bool, error)) error {
-	if err := s.prepare(); err != nil {
+	if mutation {
+		return s.mutate(operation)
+	}
+	current, err := s.snapshot()
+	if err != nil {
 		return err
 	}
-	lock, err := openPrivate(filepath.Join(s.directory, ".lock"), syscall.O_RDWR|syscall.O_CREAT)
+	_, err = operation(&current)
+	return err
+}
+
+func (s store) snapshot() (state, error) {
+	if err := s.validateDirectory(); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return state{Version: version, Questions: []question{}}, nil
+		}
+		return state{}, err
+	}
+	lock, err := os.Lstat(filepath.Join(s.directory, lockFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return state{}, fmt.Errorf("inspect store lock: %w", err)
+	}
+	if err == nil && !isPrivateFile(lock.Mode()) {
+		return state{}, errors.New("store lock must be a regular file with permissions 0600")
+	}
+	// Writers rename a complete file over the state. An open descriptor keeps
+	// that snapshot even if a writer publishes another one while we read.
+	return s.read()
+}
+
+func (s store) mutate(operation func(*state) (bool, error)) error {
+	if err := makeStoreDirectory(s.directory); err != nil {
+		return fmt.Errorf("create store directory: %w", err)
+	}
+	if err := s.validateDirectory(); err != nil {
+		return err
+	}
+	lock, err := openPrivate(filepath.Join(s.directory, lockFile), syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return fmt.Errorf("open store lock: %w", err)
 	}
@@ -68,7 +103,7 @@ func (s store) access(mutation bool, operation func(*state) (bool, error)) error
 		return err
 	}
 	changed, operationErr := operation(&current)
-	if !mutation || (operationErr != nil && !errors.Is(operationErr, errMissing)) {
+	if operationErr != nil && !errors.Is(operationErr, errMissing) {
 		return operationErr
 	}
 	if changed {
@@ -86,10 +121,7 @@ func (s store) access(mutation bool, operation func(*state) (bool, error)) error
 	return operationErr
 }
 
-func (s store) prepare() error {
-	if err := makeStoreDirectory(s.directory); err != nil {
-		return fmt.Errorf("create store directory: %w", err)
-	}
+func (s store) validateDirectory() error {
 	info, err := os.Lstat(s.directory)
 	if err != nil {
 		return fmt.Errorf("inspect store directory: %w", err)
@@ -129,7 +161,7 @@ func (s store) clearPendingWrite() error {
 	if err != nil {
 		return fmt.Errorf("inspect pending state: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if !isPrivateFile(info.Mode()) {
 		return errors.New("pending state must be a regular file with permissions 0600")
 	}
 	if err := syscall.Unlink(path); err != nil {
@@ -145,7 +177,7 @@ func openPrivate(path string, flags int) (*os.File, error) {
 	}
 	file := os.NewFile(uintptr(descriptor), path)
 	info, err := file.Stat()
-	if err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o600 {
+	if err == nil && isPrivateFile(info.Mode()) {
 		return file, nil
 	}
 	_ = file.Close()
@@ -153,6 +185,10 @@ func openPrivate(path string, flags int) (*os.File, error) {
 		return nil, err
 	}
 	return nil, errors.New("store file must be a regular file with permissions 0600")
+}
+
+func isPrivateFile(mode os.FileMode) bool {
+	return mode.IsRegular() && mode.Perm() == 0o600
 }
 
 func (s store) read() (state, error) {
